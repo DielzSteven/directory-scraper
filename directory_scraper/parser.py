@@ -2,39 +2,56 @@
 import json
 import re
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
 from .config import Config
-from .fetcher import Fetcher
+from .fetcher import Fetcher, FetchError
+
+MAX_PAGES = 200
+
+
+# Invisible control characters and broken half-characters, which no file format wants.
+UNPRINTABLE = re.compile("[\x00-\x08\x0e-\x1f\x7f\ud800-\udfff]")
+SPACE = "[ \u00a0\u2009\u202f'\u2019]"  # used between thousands in many countries
+NUMBER = re.compile(
+    r"(?:(?P<minus>(?<![\w.,])[-\u2212])(?=[^\w\s]?[.,]?\d)[^\w\s.,]?)?"
+    rf"(?P<number>\d{{1,3}}(?:{SPACE}\d{{3}})+(?!\d)(?:[.,]\d+)?|\d[\d.,]*|(?<!\w)[.,]\d+)")
 
 
 def clean_text(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value)).strip()
+    return re.sub(r"\s+", " ", UNPRINTABLE.sub("", str(value))).strip()
 
 
 def to_number(value: Any) -> int | float | None:
-    """'€1.250,50', '1,250.50' and '1 250' all become plain numbers."""
+    """The first number in the text. '€1.250,50', '1,250.50' and '1 250' are all understood."""
+    if isinstance(value, bool) or value is None:
+        return None
     if isinstance(value, (int, float)):
         return value
-    text = re.sub(r"[^\d.,\-]", "", str(value))
-    if not re.search(r"\d", text):
+    found = NUMBER.search(str(value))
+    if not found:
         return None
+    text = re.sub(SPACE, "", found["number"]).rstrip(".,")
     last_dot, last_comma = text.rfind("."), text.rfind(",")
     if last_dot >= 0 and last_comma >= 0:
         thousands = "," if last_dot > last_comma else "."
         text = text.replace(thousands, "").replace(",", ".")
     elif last_comma >= 0 or last_dot >= 0:
         mark = "," if last_comma >= 0 else "."
-        groups = text.split(mark)
-        # 1,250 is a thousands mark; 12,5 is a decimal mark.
-        if len(groups) > 2 or (len(groups[-1]) == 3 and groups[0].lstrip("-") not in ("", "0")):
+        first, *rest = text.split(mark)
+        # 1,250 and 1,25,000 are thousands marks. 12,5 is a decimal mark. 1.2.3 isn't a number.
+        if len(rest) > 1:
+            if not (1 <= len(first) <= 3 and len(rest[-1]) == 3 and all(len(part) in (2, 3) for part in rest)):
+                return None
+            text = text.replace(mark, "")
+        elif len(rest[0]) == 3 and 1 <= len(first) <= 3 and first != "0":
             text = text.replace(mark, "")
         else:
             text = text.replace(mark, ".")
     try:
-        number = float(text)
+        number = float(text) * (-1 if found["minus"] else 1)
     except ValueError:
         return None
     return int(number) if number.is_integer() else number
@@ -45,13 +62,14 @@ def convert(value: Any, kind: str | None) -> Any:
         return None
     if kind == "number":
         return to_number(value)
+    text = clean_text(value)
     if kind == "phone":
-        text = clean_text(value)
+        text = re.sub(r"(?i)^tel:", "", text).split(";")[0].strip()
         digits = re.sub(r"\D", "", text)
         return ("+" if text.startswith(("+", "00")) else "") + re.sub(r"^00", "", digits) if digits else None
     if kind == "email":
-        return clean_text(value).removeprefix("mailto:").lower() or None
-    return clean_text(value) or None
+        return unquote(re.sub(r"(?i)^mailto:", "", text).split("?")[0]).strip().lower() or None
+    return text or None
 
 
 def pick(soup: BeautifulSoup, rule: dict[str, Any], base_url: str) -> Any:
@@ -117,8 +135,11 @@ def fetch_children(fetcher: Fetcher, url: str, profile_id: str, config: Config) 
     for entity, rule in config.get("children", {}).items():
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
-        address: str | None = urljoin(url, rule["endpoint"].format(id=profile_id))
+        address: str | None = urljoin(url, rule["endpoint"].replace("{id}", quote(unquote(profile_id), safe="")))
+        limit = rule.get("max_pages", MAX_PAGES)
         while address and address not in seen:
+            if len(seen) >= limit:
+                raise FetchError(f"{entity} go on for more than {limit} pages")
             seen.add(address)
             data = json.loads(fetcher.get(address).content)
             for item in dig(data, rule["items"]) or []:

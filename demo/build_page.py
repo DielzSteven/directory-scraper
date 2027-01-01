@@ -53,8 +53,13 @@ def main(output, first, second):
             image.resize((240, 180)).save(small, "JPEG", quality=72)
         pictures[row["file"]] = "data:image/jpeg;base64," + base64.b64encode(small.getvalue()).decode()
 
-    prices = {c["id"]: c["price"]["text"] for i in ids for page in (1, 2)
-              for c in json.loads(site.classes(site.studios[i], page))["results"]}
+    prices = {}
+    for i in ids:
+        page = 1
+        while page:
+            answer = json.loads(site.classes(site.studios[i], page))
+            prices.update({c["id"]: c["price"]["text"] for c in answer["results"]})
+            page = page + 1 if answer["next"] else 0
     phones = {i: re.search(r'href="tel:[^"]*">([^<]*)<', site.profile(site.studios[i]).decode())[1] for i in ids}
     start = max(chosen, key=lambda s: (s["country"] == "Ghana", len(photos.get(s["studio_id"], [])) in (3, 6),
                                        len(classes.get(s["studio_id"], [])) <= 5))["studio_id"]

@@ -1,12 +1,11 @@
 """The run report: what was collected, whether it matches the sitemap, and what went wrong."""
-import csv
 from collections import Counter
 from datetime import datetime
 from html import escape
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
-from .export import replace_file, write_json
+from .export import replace_file, write_csv, write_json
 
 CSS = """
 :root{--bg:#f1f4f8;--card:#fff;--ink:#14213a;--soft:#55617a;--line:#d7dee8;--good:#0b6b47;--goodbg:#e2f1ea;
@@ -59,7 +58,9 @@ def tile(value: str, label: str) -> str:
 
 def table(head: list[str], rows: list[tuple[Any, ...]]) -> str:
     """Cells that are numbers line up on the right."""
-    numeric = [bool(rows) and all(isinstance(row[i], (int, float)) for row in rows) for i in range(len(rows[0]))]
+    if not rows:
+        return "<p class=meta>Nothing to show.</p>"
+    numeric = [all(isinstance(row[i], (int, float)) for row in rows) for i in range(len(rows[0]))]
 
     def cell(value: Any, i: int, tag: str = "td") -> str:
         text = f"{value:,}" if isinstance(value, (int, float)) else escape(str(value))
@@ -74,11 +75,16 @@ def verdict(report: dict[str, Any]) -> tuple[str, str, str]:
     p = report["profiles"]
     if report["outcome"] != "finished":
         return "bad", "The run stopped early", report["warning"]
+    if report.get("sitemap_problems"):
+        return "bad", "Part of the sitemap couldn't be read", report["warning"]
     if not p["all_accounted_for"]:
         return "bad", "The counts don't match the sitemap", f"{p['not_reached']:,} profiles were not reached."
     asked = "This sample covers" if report.get("limit") else "The sitemap lists"
     text = f"{asked} {p['in_sitemap']:,} profiles. {p['collected']:,} were collected"
     text += f" and {p['failed']:,} couldn't be, for the reasons listed below." if p["failed"] else "."
+    if p.get("older_copies"):
+        text += (f" {p['older_copies']:,} of those are still in the files, as copies from an earlier run."
+                 " The last_scraped column shows how old they are.")
     if report["warning"]:
         text += " " + report["warning"]
     return "", f"Every profile in the {'sample' if report.get('limit') else 'sitemap'} is accounted for", text
@@ -110,7 +116,8 @@ def page(report: dict[str, Any]) -> str:
     traffic = [("Requests sent", rq.get("requests", 0)), ("Retried after a fault", rq.get("retries", 0)),
                ("Site was busy or down (5xx)", sum(v for k, v in rq.items() if k.startswith("http_5"))),
                ("Asked to slow down (429)", rq.get("http_429", 0)), ("Connection dropped", rq.get("connection_errors", 0)),
-               ("Missing pages (404)", rq.get("http_404", 0))]
+               ("Refused (403)", rq.get("http_403", 0)), ("Missing pages (404)", rq.get("http_404", 0)),
+               ("Not allowed by robots.txt", rq.get("robots_disallowed", 0))]
     html.append("<section><h2>Requests</h2>" + table(["What happened", "Count"], traffic) + "</section></div>")
     if report["problems"]:
         shown = report["problems"][:50]
@@ -128,9 +135,4 @@ def page(report: dict[str, Any]) -> str:
 def write_report(report: dict[str, Any], out: Path) -> None:
     write_json(out / "report.json", report)
     replace_file(out / "report.html", lambda h: h.write(page(report)))
-
-    def failures(handle: TextIO) -> None:
-        writer = csv.DictWriter(handle, ["kind", "profile_id", "url", "error"])
-        writer.writeheader()
-        writer.writerows(report["problems"])
-    replace_file(out / "failures.csv", failures, newline="")
+    write_csv(out / "failures.csv", ["kind", "profile_id", "url", "error"], report["problems"])

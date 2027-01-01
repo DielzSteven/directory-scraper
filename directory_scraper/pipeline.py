@@ -16,12 +16,13 @@ from PIL import Image
 
 from .config import Config, check_config
 from .export import export_all
-from .fetcher import BlockedError, Fetcher, FetchError
+from .fetcher import BlockedError, Fetcher, FetchError, StoppedError
 from .parser import fetch_children, parse_profile
 from .report import write_report
 from .sitemap import read_sitemap
 from .store import Store, now
 
+WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(10))}
 EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
 # If this share of profiles vanishes at once, the sitemap is probably broken, so nothing is marked removed.
 MAX_REMOVED_SHARE = 0.2
@@ -30,21 +31,32 @@ QUEUED_PER_WORKER = 4
 
 
 def safe_name(text: str) -> str:
-    """A profile id becomes a folder name, so it must not be able to point somewhere else."""
-    return re.sub(r"[^A-Za-z0-9_-]+", "_", text)[:100] or "_"
+    """A profile id becomes a folder name. It can't point somewhere else, or clash with another id's folder."""
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", text)[:100] or "_"
+    if name != text or name != name.lower() or name in WINDOWS_RESERVED:
+        name += "-" + hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:8]
+    return name
 
 
-def match_profiles(pages: dict[str, str], pattern: str) -> tuple[dict[str, tuple[str, str]], int]:
-    """Keep sitemap addresses that are profiles, keyed by the id in the address."""
+def match_profiles(pages: dict[str, str], pattern: str) -> tuple[dict[str, tuple[str, str]], int, int]:
+    """Keep sitemap addresses that are profiles, keyed by the id in the address.
+
+    Also returns how many addresses aren't profiles, and how many were left out because their id was taken.
+    """
     listed: dict[str, tuple[str, str]] = {}
-    other = 0
+    other = clashes = 0
     for url, lastmod in pages.items():
         found = re.search(pattern, url)
-        if found:
+        if not found:
+            other += 1
+        elif found["id"] not in listed:
             listed[found["id"]] = (url, lastmod)
         else:
-            other += 1
-    return listed, other
+            first, first_lastmod = listed[found["id"]]
+            listed[found["id"]] = (first, max(first_lastmod, lastmod))
+            # The same address with http or https, or with a slash at the end, is the same page.
+            clashes += re.sub(r"^https?:|/$", "", first) != re.sub(r"^https?:|/$", "", url)
+    return listed, other, clashes
 
 
 class Run:
@@ -55,14 +67,15 @@ class Run:
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         polite = config.get("politeness", {})
+        self.stop = threading.Event()
         self.workers = workers or polite.get("workers", 4)
         self.fetcher = Fetcher(
             user_agent=config["user_agent"],
             per_second=polite.get("requests_per_second", 2) if per_second is None else per_second,
             retries=polite.get("retries", 4), timeout=polite.get("timeout", 30),
-            backoff=polite.get("backoff", 1.0), max_wait=polite.get("max_wait", 120))
+            backoff=polite.get("backoff", 1.0), max_wait=polite.get("max_wait", 120),
+            max_bytes=int(polite.get("max_file_mb", 50) * 1_000_000), stop=self.stop)
         self.store = Store(self.out / "state.sqlite")
-        self.stop = threading.Event()
         self.blocked: str | None = None
         self.checked: Counter[str] = Counter()
 
@@ -97,11 +110,15 @@ class Run:
         digest = hashlib.sha256(body).hexdigest()
         for row in rows:
             folder = self.out / "photos" / safe_name(row["profile_id"])
-            folder.mkdir(parents=True, exist_ok=True)
             target = folder / f"{hashlib.sha1(url.encode()).hexdigest()[:10]}.{extension}"
             part = target.with_suffix(".part")
-            part.write_bytes(body)
-            part.replace(target)
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(body)
+                part.replace(target)
+            except OSError as error:  # only this copy failed, so the others keep theirs
+                self.store.fail_photo(row, f"couldn't be saved: {error.strerror}")
+                continue
             self.store.save_photo(row, file=target.relative_to(self.out).as_posix(), sha256=digest,
                                   bytes=len(body), width=width, height=height)
 
@@ -117,6 +134,8 @@ class Run:
                 return
             try:
                 work(row)
+            except StoppedError:
+                return  # left as it was, for the next run
             except BlockedError as error:
                 self.blocked = str(error)
                 self.stop.set()
@@ -145,23 +164,38 @@ class Run:
                 raise
 
     def go(self) -> dict[str, Any]:
+        try:
+            return self._go()
+        finally:
+            self.fetcher.close()
+            self.store.close()
+
+    def _go(self) -> dict[str, Any]:
         started, clock = now(), time.monotonic()
         self.run_id = self.store.start_run()
         first = self.store.value("SELECT COUNT(*) FROM profiles") == 0
-        outcome, warning = "finished", None
+        outcome, warnings = "finished", []
+        unread: list[str] = []
         self.log("Reading the sitemap")
-        listed, other = match_profiles(read_sitemap(self.fetcher, self.config["sitemap"]),
-                                       self.config["profile_url"])
+        pages = read_sitemap(self.fetcher, self.config["sitemap"], unread)
+        listed, other, clashes = match_profiles(pages, self.config["profile_url"])
+        if unread:
+            warnings.append(f"These parts of the sitemap couldn't be read: {', '.join(unread)}. Their profiles "
+                            "weren't checked, and nothing was marked as removed.")
+        if clashes:
+            warnings.append(f"{clashes:,} address{'es' if clashes > 1 else ''} in the sitemap had the same id as "
+                            "another, so only the first was collected. Check the profile_url setting.")
         if self.limit:
             listed = dict(sorted(listed.items())[:self.limit])
         active = self.store.value("SELECT COUNT(*) FROM profiles WHERE removed_at IS NULL")
         known = {row["id"] for row in self.store.rows("SELECT id FROM profiles WHERE removed_at IS NULL")}
         gone = len(known - listed.keys())
-        trust = not self.limit and not (active and gone / active > MAX_REMOVED_SHARE)
+        trust = not self.limit and not unread and not (active and gone / active > MAX_REMOVED_SHARE)
         self.store.sync_sitemap(self.run_id, listed, mark_removed=trust)
-        if gone and not trust and not self.limit:
-            warning = (f"The sitemap lost {gone:,} of {active:,} profiles at once, which looks like a fault on "
+        if gone and not trust and not self.limit and not unread:
+            warnings.append(f"The sitemap lost {gone:,} of {active:,} profiles at once, which looks like a fault on "
                        "the site. Nothing was marked as removed.")
+        for warning in warnings:
             self.log("Warning: " + warning)
 
         profiles = self.store.profiles_to_fetch()
@@ -179,11 +213,17 @@ class Run:
             self.log(f"{len(by_address):,} photos to download" + (f", and {shared:,} repeats of them" if shared else ""))
             self._each(list(by_address.values()), self.photo, self.fail_photos, "photos")
         if self.blocked:
-            outcome, warning = "stopped", self.blocked
+            outcome = "stopped"
+            warnings.insert(0, self.blocked)
             self.log("Stopped: " + self.blocked)
 
-        entities = export_all(self.store, self.config, self.out)
-        report = self._report(listed, other, entities, first, started, time.monotonic() - clock, outcome, warning)
+        entities, notes = export_all(self.store, self.config, self.out)
+        for note in notes:
+            self.log("Warning: " + note)
+        report = self._report(listed, other, entities, first, started, time.monotonic() - clock, outcome,
+                              " ".join(warnings + notes) or None)
+        report["sitemap_problems"] = unread
+        report["profiles"]["all_accounted_for"] &= not unread
         self.store.finish_run(self.run_id, outcome, report)
         write_report(report, self.out)
         return report
@@ -191,8 +231,11 @@ class Run:
     def _report(self, listed: dict[str, tuple[str, str]], other: int, entities: dict[str, int], first: bool,
                 started: str, seconds: float, outcome: str, warning: str | None) -> dict[str, Any]:
         """Count only the profiles this run was asked for. The output folder can hold more from earlier runs."""
-        status = Counter(row["status"] for row in self.store.rows(
-            "SELECT id, status FROM profiles WHERE removed_at IS NULL") if row["id"] in listed)
+        profiles = [row for row in self.store.rows(
+            "SELECT id, status, data IS NOT NULL AS has_data FROM profiles WHERE removed_at IS NULL")
+            if row["id"] in listed]
+        status = Counter(row["status"] for row in profiles)
+        older = sum(row["has_data"] for row in profiles if row["status"] == "failed")
         changes = Counter(row["change"] for row in self.store.rows(
             "SELECT change FROM changes WHERE run_id=?", (self.run_id,)))
         photos = [row for row in self.store.rows(
@@ -210,7 +253,7 @@ class Run:
             "name": self.config["name"], "sitemap": self.config["sitemap"], "first_run": first, "limit": self.limit,
             "outcome": outcome, "warning": warning, "started": started, "seconds": round(seconds, 1),
             "profiles": {"in_sitemap": len(listed), "collected": status["done"], "failed": status["failed"],
-                         "not_reached": status["pending"],
+                         "not_reached": status["pending"], "older_copies": older,
                          "all_accounted_for": counted == len(listed) and not status["pending"]},
             "photos": {"found": photo["done"] + photo["failed"] + photo["pending"], "downloaded": photo["done"],
                        "failed": photo["failed"], "not_reached": photo["pending"], "bytes": size},

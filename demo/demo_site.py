@@ -45,6 +45,7 @@ class Directory:
     def __init__(self, studios=300, version=1, faults=True):
         self.faults = faults
         self.overrides = {}  # {path: function returning (body, type, status)}, for trying out odd answers
+        self.redirects = {}  # {path: where it sends you}
         self.ask_for_human = False  # set True to answer studio pages with a "prove you are human" page
         self.lock, self.tries, self.hits = threading.Lock(), Counter(), Counter()
         self.studios = {}
@@ -163,6 +164,8 @@ def make_handler(site):
         def do_GET(self):
             parts = urlsplit(self.path)
             path, host = parts.path, f"http://{self.headers['Host']}"
+            if path in site.redirects:
+                return self.send(b"", status=302, Location=site.redirects[path])
             if path in site.overrides:
                 with site.lock:
                     site.hits[path] += 1

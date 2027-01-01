@@ -67,7 +67,7 @@ def test_large_queues_stay_small_in_memory(start, tmp_path):
         with lock:
             seen[0] += 1
     tracemalloc.start()
-    run._each(rows, work, None, "rows")
+    run._each(rows, work, lambda row, error: None, "rows")
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     print(f"peak {peak / 1e6:.1f} MB")

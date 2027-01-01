@@ -1,7 +1,5 @@
 import csv
 import json
-import os
-import signal
 import subprocess
 import sys
 import time
@@ -73,7 +71,7 @@ def test_faults_are_retried_and_dead_pages_are_listed(start, tmp_path):
     directory, config, _ = start(studios=250)
     report = go(config, tmp_path)
     assert report["requests"]["http_503"] > 0 and report["requests"]["retries"] > 0
-    assert report["profiles"] == {"in_sitemap": 250, "collected": 249, "failed": 1, "not_reached": 0,
+    assert report["profiles"] == {"in_sitemap": 250, "collected": 249, "failed": 1, "not_reached": 0, "older_copies": 0,
                                   "all_accounted_for": True}
     assert {(p["kind"], p["error"]) for p in report["problems"]} == {
         ("profile", "HTTP 404"), ("photo", "file is not a readable photo")}
@@ -85,9 +83,11 @@ def test_killed_half_way_then_resumed(start, tmp_path):
     path.write_text(json.dumps(config))
     command = [sys.executable, "-m", "directory_scraper", str(path), "--out", str(tmp_path / "out")]
     first = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 30
     while sum(k.startswith("/studios/") for k in list(directory.hits)) < 120:
+        assert first.poll() is None and time.monotonic() < deadline, "the first run ended too early"
         time.sleep(0.01)
-    os.kill(first.pid, signal.SIGKILL)
+    first.kill()
     first.wait()
     before = Counter(directory.hits)
     done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)

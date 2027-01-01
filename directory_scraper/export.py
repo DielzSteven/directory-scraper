@@ -8,6 +8,7 @@ from typing import Any, TextIO
 
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
@@ -18,6 +19,7 @@ Row = dict[str, Any]
 Tables = dict[str, tuple[list[str], list[Row]]]
 
 EXCEL_ROW_LIMIT = 1_048_576
+EXCEL_TEXT_LIMIT = 32_767
 
 
 def build_tables(store: Store, config: Config) -> Tables:
@@ -79,7 +81,7 @@ def replace_file(path: Path, write: Callable[[TextIO], Any], newline: str | None
 
 def safe_cell(value: Any) -> Any:
     """Excel runs CSV text like =1+1 as a formula, so mark it as text. Numbers and +233... phones are left alone."""
-    if isinstance(value, str) and re.match(r"[=@\t\r]|[+-](?![\d.]+$)", value):
+    if isinstance(value, str) and re.match(r"\s*(?:[=@|]|[+-](?![\d.]+$))", value):
         return "'" + value
     return value
 
@@ -97,11 +99,25 @@ def write_json(path: Path, data: Any) -> None:
     replace_file(path, lambda handle: json.dump(data, handle, ensure_ascii=False, indent=1))
 
 
+def sheet_name(name: str, used: set[str]) -> str:
+    """Excel allows 31 characters, and no two sheets with the same name."""
+    short, number = name[:31], 2
+    while short.lower() in used:
+        short, number = f"{name[:28]}~{number}", number + 1
+    used.add(short.lower())
+    return short
+
+
+def excel_value(value: Any) -> Any:
+    return ILLEGAL_CHARACTERS_RE.sub("", value)[:EXCEL_TEXT_LIMIT] if isinstance(value, str) else value
+
+
 def write_workbook(path: Path, tables: Tables) -> None:
     book = Workbook(write_only=True)
     bold = Font(bold=True)
+    used: set[str] = set()
     for name, (columns, rows) in tables.items():
-        sheet = book.create_sheet(name[:31])
+        sheet = book.create_sheet(sheet_name(name, used))
         sheet.freeze_panes = "A2"
         for index, column in enumerate(columns, 1):
             width = 44 if column.endswith("url") or column in ("description", "caption", "file") else 20
@@ -115,22 +131,30 @@ def write_workbook(path: Path, tables: Tables) -> None:
         for row in rows[:EXCEL_ROW_LIMIT - 1]:
             cells = []
             for column in columns:
-                cell = WriteOnlyCell(sheet, row.get(column))
+                cell = WriteOnlyCell(sheet, excel_value(row.get(column)))
                 if isinstance(row.get(column), str):
                     cell.data_type = "s"  # text from a website must never run as a formula
                 cells.append(cell)
             sheet.append(cells)
-    part = path.with_name("part_" + path.name)
+    part = path.with_name(path.name + ".part")
     book.save(part)
     part.replace(path)
 
 
-def export_all(store: Store, config: Config, out: Path) -> dict[str, int]:
+def export_all(store: Store, config: Config, out: Path) -> tuple[dict[str, int], list[str]]:
+    """Write every file. Returns the row counts, and anything the person should know."""
     tables = build_tables(store, config)
     for folder in ("csv", "json"):
         (out / folder).mkdir(exist_ok=True)
     for name, (columns, rows) in tables.items():
         write_csv(out / "csv" / f"{name}.csv", columns, rows)
         write_json(out / "json" / f"{name}.json", rows)
-    write_workbook(out / "directory.xlsx", tables)
-    return {name: len(rows) for name, (_, rows) in tables.items()}
+    counts = {name: len(rows) for name, (_, rows) in tables.items()}
+    notes = [f"{name} has {count:,} rows, more than Excel can hold, so directory.xlsx is missing the last ones. "
+             "The CSV and JSON files have them all." for name, count in counts.items() if count >= EXCEL_ROW_LIMIT]
+    try:
+        write_workbook(out / "directory.xlsx", tables)
+    except OSError as error:
+        notes.append(f"The Excel file couldn't be saved ({error.strerror}). If it's open, close it and run again. "
+                     "The CSV and JSON files are complete.")
+    return counts, notes

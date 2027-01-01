@@ -13,12 +13,19 @@ def positive(text: str) -> int:
     return number
 
 
+def pace(text: str) -> float:
+    number = float(text)
+    if not 0 <= number < float("inf"):
+        raise argparse.ArgumentTypeError("should be 0 or more")
+    return number
+
+
 def main() -> None:
     options = argparse.ArgumentParser(prog="directory_scraper", description=__doc__)
     options.add_argument("config", help="settings file for the website")
     options.add_argument("--out", default="output", help="folder for the results (default: output)")
     options.add_argument("--limit", type=positive, help="only the first N profiles, for a quick sample")
-    options.add_argument("--rate", type=float, help="requests per second, replacing the config (0 = no limit)")
+    options.add_argument("--rate", type=pace, help="requests per second, replacing the config (0 = no limit)")
     options.add_argument("--workers", type=positive, help="how many downloads at once, replacing the config")
     choice = options.parse_args()
     try:

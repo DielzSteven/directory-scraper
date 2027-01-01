@@ -36,6 +36,10 @@ class Store:
         self.db.executescript(SCHEMA)
         self.lock = threading.Lock()
 
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
     def rows(self, sql: str, args: Any = ()) -> list[sqlite3.Row]:
         with self.lock:
             return self.db.execute(sql, args).fetchall()
@@ -65,7 +69,7 @@ class Store:
                 else:
                     self.db.execute("UPDATE profiles SET url=?, lastmod=? WHERE id=?", (url, lastmod, profile_id))
                     if known[profile_id]["removed_at"]:
-                        self.db.execute("UPDATE profiles SET removed_at=NULL, status='pending' WHERE id=?",
+                        self.db.execute("UPDATE profiles SET removed_at=NULL, status='pending', hash=NULL WHERE id=?",
                                         (profile_id,))
             gone = [i for i, row in known.items() if i not in listed and not row["removed_at"]]
             if mark_removed:

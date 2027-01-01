@@ -30,14 +30,14 @@ def test_retry_after_number_or_date():
 
 
 def test_pacing(monkeypatch):
-    clock, naps = [100.0], []
-    monkeypatch.setattr("time.monotonic", lambda: clock[0])
-    monkeypatch.setattr("time.sleep", naps.append)
+    naps = []
+    monkeypatch.setattr("time.monotonic", lambda: 100.0)
     pacer = Pacer(2)
+    monkeypatch.setattr(pacer.stop, "wait", naps.append)
     for _ in range(4):
         pacer.wait()
     assert naps == [0.5, 1.0, 1.5]
 
 
 def test_default_is_slow():
-    assert Fetcher("x").pacer.interval == 0.5
+    assert Fetcher("x").per_second == 2
