@@ -1,5 +1,7 @@
 # Directory scraper
 
+[![CI](https://github.com/DielzSteven/directory-scraper/actions/workflows/ci.yml/badge.svg)](https://github.com/DielzSteven/directory-scraper/actions/workflows/ci.yml)
+
 Collects every profile and photo from a directory website, and saves them as linked CSV and JSON files, an Excel workbook and folders of photos. Run it again later and it only collects what changed.
 
 **See the results:** https://dielzsteven.github.io/directory-scraper/
