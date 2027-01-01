@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Install package and check tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test]" ruff mypy
+
+      - name: Lint with ruff
+        if: matrix.python-version == '3.12'
+        run: ruff check directory_scraper tests demo
+
+      - name: Type-check with mypy
+        if: matrix.python-version == '3.12'
+        run: mypy
+
+      - name: Run tests
+        run: pytest
+
