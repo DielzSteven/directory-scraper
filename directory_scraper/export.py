@@ -1,6 +1,7 @@
 """Writes the collected data as CSV, JSON and one Excel workbook. Tables are joined by id."""
 import csv
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TextIO
@@ -76,12 +77,19 @@ def replace_file(path: Path, write: Callable[[TextIO], Any], newline: str | None
     part.replace(path)
 
 
+def safe_cell(value: Any) -> Any:
+    """Excel runs CSV text like =1+1 as a formula, so mark it as text. Numbers and +233... phones are left alone."""
+    if isinstance(value, str) and re.match(r"[=@\t\r]|[+-](?![\d.]+$)", value):
+        return "'" + value
+    return value
+
+
 def write_csv(path: Path, columns: list[str], rows: list[Row]) -> None:
     def write(handle: TextIO) -> None:
         handle.write("\ufeff")  # so Excel reads accents correctly
         writer = csv.DictWriter(handle, columns)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({column: safe_cell(row.get(column)) for column in columns} for row in rows)
     replace_file(path, write, newline="")
 
 

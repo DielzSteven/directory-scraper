@@ -14,7 +14,11 @@ CHALLENGE_TEXT = (b"just a moment...", b"cf-chl", b"challenge-platform", b"atten
 
 
 class FetchError(Exception):
-    """One address could not be downloaded."""
+    """One address could not be downloaded. `status` is the HTTP status, when there was one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class BlockedError(Exception):
@@ -82,7 +86,8 @@ class Fetcher:
         self._blocks_in_a_row = 0
         self._lock = threading.Lock()
         self._local = threading.local()
-        self._robots: dict[str, urllib.robotparser.RobotFileParser] = {}
+        self._robots: dict[str, urllib.robotparser.RobotFileParser | str] = {}
+        self._robots_locks: dict[str, threading.Lock] = {}
 
     def _session(self) -> requests.Session:
         if not hasattr(self._local, "session"):
@@ -95,22 +100,33 @@ class Fetcher:
             self.counts[key] += 1
 
     def _robots_for(self, url: str) -> urllib.robotparser.RobotFileParser:
+        """Read a site's robots.txt once. The first worker fetches it and the others wait for the answer."""
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         with self._lock:
-            if origin in self._robots:
-                return self._robots[origin]
+            origin_lock = self._robots_locks.setdefault(origin, threading.Lock())
+        with origin_lock:
+            if origin not in self._robots:
+                self._robots[origin] = self._read_robots(origin)
+            rules = self._robots[origin]
+        if isinstance(rules, str):
+            raise FetchError(rules)
+        return rules
+
+    def _read_robots(self, origin: str) -> urllib.robotparser.RobotFileParser | str:
+        """Return the rules, or the reason they couldn't be read. Without them, nothing on that site is fetched."""
         rules = urllib.robotparser.RobotFileParser()
         try:
-            answer = self._session().get(origin + "/robots.txt", timeout=self.timeout)
-            rules.parse(answer.text.splitlines() if answer.status_code == 200 else [])
-        except requests.RequestException as error:
-            raise FetchError(f"could not read robots.txt: {type(error).__name__}") from error
-        with self._lock:
-            self._robots[origin] = rules
-            delay = rules.crawl_delay(self.user_agent)
-            if delay and float(delay) > self.pacer.interval:
-                self.pacer.interval = float(delay)
+            text = self._download(origin + "/robots.txt").text
+        except FetchError as error:
+            # A plain "not found" means the site has no rules. Anything else means we don't know them.
+            if error.status is None or error.status == 429 or not 400 <= error.status < 500:
+                return f"could not read robots.txt: {error}"
+            text = ""
+        rules.parse(text.splitlines())
+        delay = rules.crawl_delay(self.user_agent)
+        if delay and float(delay) > self.pacer.interval:
+            self.pacer.interval = float(delay)
         return rules
 
     def allowed(self, url: str) -> bool:
@@ -121,8 +137,11 @@ class Fetcher:
         if not self.allowed(url):
             self._count("robots_disallowed")
             raise FetchError("not allowed by robots.txt")
+        return self._download(url)
 
-        problem = "no attempt made"
+    def _download(self, url: str) -> requests.Response:
+        """Paced, with retries. Every request goes through here, robots.txt included."""
+        problem, status = "no attempt made", None
         for attempt in range(self.retries + 1):
             if attempt:
                 self._count("retries")
@@ -132,7 +151,7 @@ class Fetcher:
             try:
                 response = self._session().get(url, timeout=self.timeout)
             except requests.RequestException as error:
-                problem = type(error).__name__
+                problem, status = type(error).__name__, None
                 self._count("connection_errors")
             else:
                 self._count(f"http_{response.status_code}")
@@ -143,9 +162,10 @@ class Fetcher:
                     with self._lock:
                         self._blocks_in_a_row = 0
                     return response
-                problem = f"HTTP {response.status_code}"
-                if response.status_code not in RETRY_STATUSES:
-                    raise FetchError(problem)
+                status = response.status_code
+                problem = f"HTTP {status}"
+                if status not in RETRY_STATUSES:
+                    raise FetchError(problem, status)
                 wait = parse_retry_after(response.headers.get("Retry-After"))
                 if wait is not None:
                     wait = min(wait, self.max_wait)
@@ -153,7 +173,7 @@ class Fetcher:
             if attempt < self.retries:
                 time.sleep(wait if wait is not None else
                            min(self.max_wait, self.backoff * 2 ** attempt) * random.uniform(0.5, 1.0))
-        raise FetchError(f"{problem} after {self.retries + 1} tries")
+        raise FetchError(f"{problem} after {self.retries + 1} tries", status)
 
     def _blocked(self, url: str) -> None:
         with self._lock:

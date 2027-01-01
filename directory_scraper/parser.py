@@ -2,7 +2,7 @@
 import json
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -65,7 +65,18 @@ def pick(soup: BeautifulSoup, rule: dict[str, Any], base_url: str) -> Any:
 
 
 def last_part(url: str) -> str:
-    return url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    return urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+
+
+def link_address(href: Any, page_url: str) -> str | None:
+    """The full address of a link, or None if it only points back at the same page or isn't a web page."""
+    address = urlsplit(urljoin(page_url, str(href or "").strip()))
+    page = urlsplit(page_url)
+    if address.scheme not in ("http", "https") or not address.path.strip("/"):
+        return None
+    if (address.netloc, address.path.rstrip("/")) == (page.netloc, page.path.rstrip("/")):
+        return None
+    return address._replace(fragment="").geturl()
 
 
 def dig(data: Any, path: str) -> Any:
@@ -83,7 +94,9 @@ def parse_profile(html: bytes, url: str, config: Config) -> tuple[dict[str, Any]
     for entity, rule in config.get("links", {}).items():
         found: dict[str, dict[str, str]] = {}
         for node in soup.select(rule["css"]):
-            address = urljoin(url, str(node.get("href", "")))
+            address = link_address(node.get("href"), url)
+            if address is None:
+                continue
             found[last_part(address)] = {"id": last_part(address), "name": clean_text(node.get_text(" ")),
                                          "url": address}
         links[entity] = list(found.values())

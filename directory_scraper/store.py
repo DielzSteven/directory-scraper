@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS photos (
   status TEXT NOT NULL DEFAULT 'pending', error TEXT, file TEXT, sha256 TEXT,
   bytes INTEGER, width INTEGER, height INTEGER, PRIMARY KEY (profile_id, url));
 CREATE INDEX IF NOT EXISTS photo_status ON photos(status);
+CREATE INDEX IF NOT EXISTS photo_url ON photos(url);
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY, started TEXT, finished TEXT, outcome TEXT, report TEXT);
 CREATE TABLE IF NOT EXISTS changes (run_id INTEGER, profile_id TEXT, change TEXT);
@@ -110,6 +111,11 @@ class Store:
         return self.rows("SELECT ph.* FROM photos ph JOIN profiles p ON p.id=ph.profile_id "
                          "WHERE p.removed_at IS NULL AND ph.status IN ('pending','failed') "
                          "ORDER BY ph.profile_id, ph.position")
+
+    def photo_file(self, url: str) -> str | None:
+        """A file already saved from this address, for any profile."""
+        found = self.rows("SELECT file FROM photos WHERE url=? AND status='done' LIMIT 1", (url,))
+        return found[0]["file"] if found else None
 
     def save_photo(self, photo: Any, **info: Any) -> None:
         self.write("UPDATE photos SET status='done', error=NULL, file=:file, sha256=:sha256, bytes=:bytes, "

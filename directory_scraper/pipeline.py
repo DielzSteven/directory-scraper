@@ -78,8 +78,14 @@ class Run:
         change = self.store.save_profile(self.run_id, row["id"], row["lastmod"], digest, data, photos)
         self.checked[change or "unchanged"] += 1
 
-    def photo(self, row: Any) -> None:
-        body = self.fetcher.get(row["url"]).content
+    def photo(self, rows: list[Any]) -> None:
+        """Save one photo for every profile that shows it. The address is only downloaded once."""
+        url = rows[0]["url"]
+        saved = self.store.photo_file(url)
+        if saved and (self.out / saved).is_file():
+            body = (self.out / saved).read_bytes()
+        else:
+            body = self.fetcher.get(url).content
         try:
             with Image.open(io.BytesIO(body)) as image:
                 image.load()
@@ -88,15 +94,20 @@ class Run:
             extension = None
         if not extension:
             raise FetchError("file is not a readable photo")
-        folder = self.out / "photos" / safe_name(row["profile_id"])
-        folder.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(body).hexdigest()
-        target = folder / f"{hashlib.sha1(row['url'].encode()).hexdigest()[:10]}.{extension}"
-        part = target.with_suffix(".part")
-        part.write_bytes(body)
-        part.replace(target)
-        self.store.save_photo(row, file=target.relative_to(self.out).as_posix(), sha256=digest,
-                              bytes=len(body), width=width, height=height)
+        for row in rows:
+            folder = self.out / "photos" / safe_name(row["profile_id"])
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f"{hashlib.sha1(url.encode()).hexdigest()[:10]}.{extension}"
+            part = target.with_suffix(".part")
+            part.write_bytes(body)
+            part.replace(target)
+            self.store.save_photo(row, file=target.relative_to(self.out).as_posix(), sha256=digest,
+                                  bytes=len(body), width=width, height=height)
+
+    def fail_photos(self, rows: list[Any], error: str) -> None:
+        for row in rows:
+            self.store.fail_photo(row, error)
 
     def _each(self, rows: Sequence[Any], work: Callable[[Any], None], fail: Callable[[Any, str], None],
               label: str) -> None:
@@ -161,8 +172,12 @@ class Run:
         photos = [] if self.stop.is_set() else [row for row in self.store.photos_to_fetch()
                                                 if not self.limit or row["profile_id"] in listed]
         if photos:
-            self.log(f"{len(photos):,} photos to download")
-            self._each(photos, self.photo, self.store.fail_photo, "photos")
+            by_address: dict[str, list[Any]] = {}
+            for row in photos:
+                by_address.setdefault(row["url"], []).append(row)
+            shared = len(photos) - len(by_address)
+            self.log(f"{len(by_address):,} photos to download" + (f", and {shared:,} repeats of them" if shared else ""))
+            self._each(list(by_address.values()), self.photo, self.fail_photos, "photos")
         if self.blocked:
             outcome, warning = "stopped", self.blocked
             self.log("Stopped: " + self.blocked)

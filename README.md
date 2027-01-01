@@ -45,7 +45,7 @@ If a request fails it tries again, waiting longer each time, and waits as long a
 
 On later runs it compares dates in the sitemap. Profiles that are new or have a newer date are collected, and ones no longer listed are taken out of the files. If more than a fifth of the profiles vanish at once it assumes the sitemap is broken, keeps everything and says so in the report.
 
-It follows `robots.txt`. If the site answers with "prove you are human" pages it saves its progress and stops. It doesn't try to get around them. Ask the site owner to allow your IP address.
+It follows `robots.txt`. If that file can't be read because the site is down, it doesn't guess: it collects nothing from that site and tells you why. If the site answers with "prove you are human" pages it saves its progress and stops. It doesn't try to get around them. Ask the site owner to allow your IP address.
 
 ## Install it as a command
 
@@ -63,8 +63,8 @@ Copy `config.demo.json` and change the addresses and selectors. Check first that
 | `sitemap` | Address of the XML sitemap. Indexes and `.gz` files work |
 | `profile_url` | Pattern that picks out profile pages. The `id` part becomes the profile's id |
 | `fields` | A CSS selector for each column. `type` can be `number`, `phone`, `email` or `url` |
-| `links` | Things many profiles share, such as categories. These become their own table |
-| `children` | Lists that load as JSON, with the address and the path to each value |
+| `links` | Things many profiles share, such as categories. These become their own table, and the last part of each link's address is the id |
+| `children` | Lists that load as JSON, with the address and the path to each value. Put the item's own id first in `fields`: it becomes the first column, followed by the profile's id |
 | `photos` | Selector for the photos, and which attributes hold the address |
 | `politeness` | Requests per second, downloads at once, and number of retries |
 
@@ -79,6 +79,8 @@ The default is 2 requests a second. At that pace 24,000 profiles with 100,000 ph
 - It needs a sitemap. A site without one needs a different way to find its pages.
 - It relies on the sitemap's dates to spot changes. If a site never updates them, changes are missed.
 - A photo that is replaced but keeps the same address isn't downloaded again.
+- Categories that differ only after a `?` in the address, like `/list?type=3`, aren't told apart.
+- In the CSV files, text that Excel could run as a formula has a `'` in front. The JSON files keep the original text.
 - It doesn't run a page's JavaScript. The data has to be in the page or in a JSON address.
 - It doesn't upload to cloud storage.
 

@@ -44,6 +44,7 @@ def rng(*parts):
 class Directory:
     def __init__(self, studios=300, version=1, faults=True):
         self.faults = faults
+        self.overrides = {}  # {path: function returning (body, type, status)}, for trying out odd answers
         self.ask_for_human = False  # set True to answer studio pages with a "prove you are human" page
         self.lock, self.tries, self.hits = threading.Lock(), Counter(), Counter()
         self.studios = {}
@@ -162,6 +163,11 @@ def make_handler(site):
         def do_GET(self):
             parts = urlsplit(self.path)
             path, host = parts.path, f"http://{self.headers['Host']}"
+            if path in site.overrides:
+                with site.lock:
+                    site.hits[path] += 1
+                body, kind, status = site.overrides[path]()
+                return self.send(body, kind, status)
             if path == "/robots.txt":
                 return self.send(b"User-agent: *\nDisallow: /account/\n", "text/plain")
             if path == "/_hits":
