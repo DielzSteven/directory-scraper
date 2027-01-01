@@ -1,0 +1,40 @@
+{
+  "name": "Craft Studio Directory (demo)",
+  "user_agent": "DirectoryScraperDemo/1.0 (+https://example.com/contact)",
+  "sitemap": "http://127.0.0.1:8800/sitemap.xml",
+  "profile_url": "/studios/(?P<id>[a-z0-9-]+)/?$",
+  "entity": "studios",
+  "id_column": "studio_id",
+  "politeness": {"requests_per_second": 2, "workers": 4, "retries": 4, "timeout": 30, "backoff": 1.0},
+  "required": ["name"],
+  "fields": {
+    "name": {"css": "h1"},
+    "description": {"css": ".about p"},
+    "city": {"css": "[itemprop=addressLocality]"},
+    "country": {"css": "[itemprop=addressCountry]"},
+    "phone": {"css": "a[href^='tel:']", "type": "phone"},
+    "email": {"css": "a[href^='mailto:']", "attr": "href", "type": "email"},
+    "website": {"css": "a.website", "attr": "href", "type": "url"},
+    "rating": {"css": "[itemprop=ratingValue]", "type": "number"},
+    "reviews": {"css": "[itemprop=reviewCount]", "type": "number"}
+  },
+  "links": {
+    "crafts": {"css": "a.craft", "id_column": "craft_id"}
+  },
+  "children": {
+    "classes": {
+      "endpoint": "/api/studios/{id}/classes?page=1",
+      "items": "results",
+      "next": "next",
+      "fields": {
+        "class_id": {"path": "id"},
+        "title": {"path": "title"},
+        "price": {"path": "price.text", "type": "number"},
+        "currency": {"path": "price.currency"},
+        "minutes": {"path": "minutes", "type": "number"},
+        "places": {"path": "places", "type": "number"}
+      }
+    }
+  },
+  "photos": {"css": ".gallery img", "attrs": ["data-src", "src"]}
+}
