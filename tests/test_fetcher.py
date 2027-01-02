@@ -66,6 +66,41 @@ def test_redirects_cannot_lead_past_robots(start):
         fetcher.get(address(server) + "/loop")
 
 
+@pytest.mark.parametrize("location", ["/robots.txt", "", "ftp://example.com/robots.txt", "http://[example.com/"])
+def test_robots_that_redirects_nowhere_useful_is_not_read_as_allow_all(start, location):
+    site, _, server = start(studios=2, faults=False)
+    site.overrides["/account/1"] = lambda: (b"private", "text/plain", 200)
+    site.redirects = {"/robots.txt": location}
+    fetcher = Fetcher("x", per_second=0)
+    with pytest.raises(FetchError, match="could not read robots.txt"):
+        fetcher.get(address(server) + "/account/1")
+    assert site.hits["/account/1"] == 0 and fetcher.counts["retries"] == 0
+
+
+def test_robots_rules_still_apply_after_a_byte_order_mark(start):
+    site, _, server = start(studios=2, faults=False)
+    site.overrides["/robots.txt"] = lambda: (b"\xef\xbb\xbf" + RULES, "text/plain", 200)
+    assert not Fetcher("x", per_second=0).allowed(address(server) + "/account/1")
+
+
+@pytest.mark.parametrize("location, reason", [
+    ("", "without a Location"), ("ftp://example.com/a", "not an http"), ("http://[example.com/", "invalid URL")])
+def test_a_redirect_that_cannot_be_followed_is_an_error(start, location, reason):
+    site, _, server = start(studios=2, faults=False)
+    site.redirects = {"/go": location}
+    with pytest.raises(FetchError, match=reason):
+        Fetcher("x", per_second=0).get(address(server) + "/go")
+
+
+@pytest.mark.parametrize("url", ["/studios/a", "ftp://example.com/a", "http:///a", "http://[example.com/",
+                                 "http://127.0.0.1:99999/"])
+def test_unusable_urls_fail_without_retries(url):
+    fetcher = Fetcher("x", per_second=0)
+    with pytest.raises(FetchError, match="URL"):
+        fetcher.get(url)
+    assert fetcher.counts["retries"] == 0
+
+
 def test_robots_requests_are_paced(start):
     _, _, server = start(studios=2, faults=False)
     fetcher = Fetcher("x", per_second=10)

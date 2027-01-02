@@ -1,4 +1,4 @@
-"""Downloads pages politely: paced requests, robots.txt, retries, and a stop when blocked."""
+"""HTTP client with per-origin rate limiting, robots.txt, retries and bot-challenge detection."""
 import email.utils
 import math
 import re
@@ -20,7 +20,7 @@ CHALLENGE_TEXT = (b"just a moment...", b"cf-chl", b"challenge-platform", b"atten
 
 
 class FetchError(Exception):
-    """One address could not be downloaded. `status` is the HTTP status, when there was one."""
+    """A URL couldn't be fetched. `status` is only set for HTTP error responses."""
 
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
@@ -28,15 +28,15 @@ class FetchError(Exception):
 
 
 class ChallengeError(FetchError):
-    """The site asked for a human check instead of answering."""
+    """Got a bot challenge (Cloudflare or similar) instead of the page."""
 
 
 class BlockedError(Exception):
-    """The site is refusing the crawler. The run should stop, not push on."""
+    """Too many challenges. Abort the run."""
 
 
 class StoppedError(Exception):
-    """The run is stopping, so this request was given up. It will be tried again next time."""
+    """Request abandoned because the run is shutting down. Not a failure: the next run picks it up."""
 
 
 @dataclass
@@ -52,7 +52,7 @@ class Page:
 
 
 class Pacer:
-    """Spaces requests to one website evenly across every worker."""
+    """Rate limiter for one origin, shared by all workers."""
 
     def __init__(self, per_second: float, stop: threading.Event | None = None) -> None:
         self.interval = 1.0 / per_second if per_second else 0.0
@@ -69,7 +69,7 @@ class Pacer:
             raise StoppedError
 
     def pause(self, seconds: float) -> None:
-        """Hold every worker back, for example when the site says 'slow down'."""
+        """Push back the next slot for every worker (Retry-After)."""
         with self._lock:
             self._next = max(self._next, time.monotonic() + seconds)
 
@@ -79,7 +79,7 @@ class Pacer:
 
 
 def parse_retry_after(value: str | None) -> float | None:
-    """Seconds to wait from a Retry-After header, which can be a number or a date."""
+    """Retry-After in seconds. The header is either a number or an HTTP date."""
     if not value:
         return None
     try:
@@ -93,7 +93,7 @@ def parse_retry_after(value: str | None) -> float | None:
 
 
 def looks_like_challenge(page: Page) -> bool:
-    """True for a 'prove you are human' page. These are reported, never worked around."""
+    # Detected so the run can stop and say so. Don't add a bypass here.
     if page.headers.get("cf-mitigated", "").lower() == "challenge":
         return True
     if page.status_code not in (403, 429, 503):
@@ -103,8 +103,37 @@ def looks_like_challenge(page: Page) -> bool:
 
 
 def origin_of(url: str) -> str:
-    parts = urlsplit(url)
+    """Return scheme://host[:port], or raise FetchError if `url` isn't absolute http(s).
+
+    _download calls this first, so it is the URL check for pages, redirects, robots.txt and sitemaps alike.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError as error:  # unbalanced [ ] in the host
+        raise FetchError(f"invalid URL {url!r}") from error
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise FetchError(f"not an http(s) URL: {url!r}")
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def redirect_target(page: Page) -> str | None:
+    """Absolute URL the page redirects to, or None if it isn't a redirect."""
+    if page.status_code not in REDIRECT_STATUSES:
+        return None
+    location = page.headers.get("Location")
+    if not location:
+        raise FetchError(f"HTTP {page.status_code} without a Location header")
+    try:
+        return urljoin(page.url, location)
+    except ValueError as error:
+        raise FetchError(f"redirected to an invalid URL {location!r}") from error
+
+
+class _Session(requests.Session):
+    def get_redirect_target(self, resp: requests.Response) -> None:
+        # Even with allow_redirects=False, requests prepares the next hop. That reads the whole body, whatever
+        # max_bytes says, and raises a bare ValueError if the Location is malformed. _follow does the redirects.
+        return None
 
 
 class Fetcher:
@@ -126,7 +155,7 @@ class Fetcher:
         self._blocks: Counter[str] = Counter()
         self._lock = threading.Lock()
         self._local = threading.local()
-        self._sessions: list[requests.Session] = []
+        self._sessions: list[_Session] = []
         self._pacers: dict[str, Pacer] = {}
         self._robots: dict[str, urllib.robotparser.RobotFileParser | str] = {}
         self._robots_locks: dict[str, threading.Lock] = {}
@@ -135,9 +164,9 @@ class Fetcher:
         for session in self._sessions:
             session.close()
 
-    def _session(self) -> requests.Session:
+    def _session(self) -> _Session:
         if not hasattr(self._local, "session"):
-            session = requests.Session()
+            session = _Session()
             session.headers["User-Agent"] = self.user_agent
             self._local.session = session
             with self._lock:
@@ -149,12 +178,11 @@ class Fetcher:
             self.counts[key] += 1
 
     def _pacer(self, origin: str) -> Pacer:
-        """Each website has its own pace, so a slow one doesn't hold up the others."""
         with self._lock:
             return self._pacers.setdefault(origin, Pacer(self.per_second, self.stop))
 
     def _robots_for(self, url: str) -> urllib.robotparser.RobotFileParser:
-        """Read a site's robots.txt once. The first worker fetches it and the others wait for the answer."""
+        """Cached rules for the URL's origin. The per-origin lock means one fetch even if all workers ask at once."""
         origin = origin_of(url)
         with self._lock:
             origin_lock = self._robots_locks.setdefault(origin, threading.Lock())
@@ -167,24 +195,21 @@ class Fetcher:
         return rules
 
     def _read_robots(self, origin: str) -> urllib.robotparser.RobotFileParser | str:
-        """Return the rules, or the reason they couldn't be read. Without them, nothing on that site is fetched."""
+        """Parsed rules, or an error string. The string is cached too, so a dead robots.txt isn't retried per URL."""
         rules = urllib.robotparser.RobotFileParser()
         address = origin + "/robots.txt"
         try:
-            page = self._download(address)
-            for _ in range(MAX_REDIRECTS):
-                if page.status_code not in REDIRECT_STATUSES:
-                    break
-                page = self._download(urljoin(page.url, page.headers.get("Location", "")))
-            text = page.content.decode("utf-8", "replace") if page.status_code == 200 else ""
+            page = self._follow(address, check_robots=False)
+            # utf-8-sig because a BOM would hide the first User-agent line, and every rule under it.
+            text = page.content.decode("utf-8-sig", "replace") if page.status_code == 200 else ""
         except ChallengeError as error:
             raise BlockedError(self._blocked_message(address)) from error
         except FetchError as error:
-            # A plain "not found" means the site has no rules. Anything else means we don't know them.
+            # 4xx other than 429 counts as having no robots.txt. Otherwise there may be one, so fail closed.
             if error.status is None or error.status == 429 or not 400 <= error.status < 500:
                 return f"could not read robots.txt: {error}"
             text = ""
-        # Python only understands whole numbers here, so hand it thousandths of a second.
+        # RobotFileParser drops a fractional Crawl-delay, so pass it milliseconds.
         text = re.sub(r"(?im)^(\s*crawl-delay\s*:\s*)(\d+\.?\d*|\.\d+)",
                       lambda found: found[1] + str(math.ceil(float(found[2]) * 1000)), text)
         rules.parse(text.splitlines())
@@ -197,22 +222,23 @@ class Fetcher:
         return not self.respect_robots or self._robots_for(url).can_fetch(self.user_agent, url)
 
     def get(self, url: str) -> Page:
-        """Return the page, following redirects. Each address on the way is checked against robots.txt."""
+        return self._follow(url, check_robots=True)
+
+    def _follow(self, url: str, check_robots: bool) -> Page:
+        """Fetch `url` and follow redirects, checking robots.txt at every hop (except for robots.txt itself)."""
         for _ in range(MAX_REDIRECTS + 1):
-            if not self.allowed(url):
+            if check_robots and not self.allowed(url):
                 self._count("robots_disallowed")
                 raise FetchError("not allowed by robots.txt")
             page = self._download(url)
-            following = page.headers.get("Location")
-            if page.status_code not in REDIRECT_STATUSES or not following:
+            target = redirect_target(page)
+            if target is None:
                 return page
-            url = urljoin(url, following)
-            if urlsplit(url).scheme not in ("http", "https"):
-                raise FetchError("redirected to something that isn't a web page")
+            url = target
         raise FetchError(f"more than {MAX_REDIRECTS} redirects")
 
     def _request(self, url: str) -> Page:
-        """One request, read in pieces so an endless or huge answer can't fill the memory."""
+        """A single GET, streamed to enforce max_bytes and an overall deadline (requests' timeout is per read)."""
         deadline = time.monotonic() + self.timeout * 10
         with self._session().get(url, timeout=self.timeout, allow_redirects=False, stream=True) as response:
             body = bytearray()
@@ -225,7 +251,7 @@ class Fetcher:
             return Page(url, response.status_code, response.headers, bytes(body))
 
     def _download(self, url: str) -> Page:
-        """Paced, with retries. Every request goes through here, robots.txt included."""
+        """GET with rate limiting and retries. Redirects come back as they are, for _follow to handle."""
         origin = origin_of(url)
         pacer = self._pacer(origin)
         problem, status = "no attempt made", None
@@ -239,6 +265,8 @@ class Fetcher:
             wait = None
             try:
                 page = self._request(url)
+            except requests.exceptions.InvalidURL as error:  # a bad port, say, which no retry will fix
+                raise FetchError(f"invalid URL {url!r}") from error
             except requests.RequestException as error:
                 problem, status = type(error).__name__, None
                 self._count("connection_errors")
@@ -267,7 +295,7 @@ class Fetcher:
         raise FetchError(f"{problem} after {self.retries + 1} tries", status)
 
     def _blocked(self, origin: str, url: str) -> None:
-        """Stop after several human checks in a row, or many in total if they come and go."""
+        """Count a challenge. Raises BlockedError at block_limit in a row, or 4x that in total."""
         with self._lock:
             self._blocks_in_a_row[origin] += 1
             self._blocks[origin] += 1

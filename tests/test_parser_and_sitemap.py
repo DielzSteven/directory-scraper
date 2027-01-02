@@ -2,10 +2,11 @@ import gzip
 import json
 
 import pytest
-from conftest import go
+from conftest import address, go
 
-from directory_scraper.fetcher import FetchError
+from directory_scraper.fetcher import Fetcher, FetchError
 from directory_scraper.parser import convert, fetch_children, parse_profile, to_number
+from directory_scraper.sitemap import read_sitemap
 
 
 @pytest.mark.parametrize("text, number", [
@@ -79,6 +80,47 @@ def test_one_missing_sitemap_part_does_not_lose_the_rest(start, tmp_path):
     report = go(config, tmp_path)
     assert report["profiles"]["in_sitemap"] == 1000 and not report["profiles"]["all_accounted_for"]
     assert report["changes"]["removed"] == 0 and "sitemap-studios-2" in report["warning"]
+
+
+def sitemap_index(*addresses):
+    parts = "".join(f"<sitemap><loc>{address}</loc></sitemap>" for address in addresses)
+    return f"<sitemapindex>{parts}</sitemapindex>".encode()
+
+
+@pytest.mark.parametrize("part, reason", [
+    ("{host}/sorry.xml", "root element is <html>"), ("http://[example.com/a.xml", "invalid URL"),
+    ("ftp://example.com/a.xml", "not an http")])
+def test_an_unusable_sitemap_part_is_reported_and_the_rest_is_read(start, part, reason):
+    site, _, server = start(studios=2, faults=False)
+    host = address(server)
+    part = part.format(host=host)
+    site.overrides["/index.xml"] = lambda: (sitemap_index(part, f"{host}/good.xml"), "application/xml", 200)
+    site.overrides["/sorry.xml"] = lambda: (b"<html><body>Back soon</body></html>", "text/html", 200)
+    site.overrides["/good.xml"] = lambda: (b"<urlset><url><loc>https://example.com/a</loc></url></urlset>",
+                                           "application/xml", 200)
+    failed = []
+    assert read_sitemap(Fetcher("x", per_second=0), f"{host}/index.xml", failed) == {"https://example.com/a": ""}
+    assert len(failed) == 1 and failed[0].startswith(part) and reason in failed[0]
+
+
+def test_sitemap_indexes_nested_too_deep_are_reported(start):
+    site, _, server = start(studios=2, faults=False)
+    host = address(server)
+    for n in range(8):
+        body = sitemap_index(f"{host}/level-{n + 1}.xml")
+        site.overrides[f"/level-{n}.xml"] = lambda body=body: (body, "application/xml", 200)
+    failed = []
+    assert read_sitemap(Fetcher("x", per_second=0), f"{host}/level-0.xml", failed) == {}
+    assert len(failed) == 1 and "nested" in failed[0]
+
+
+def test_a_page_listed_twice_keeps_its_newest_date(start):
+    site, _, server = start(studios=2, faults=False)
+    dates = ("<lastmod>2027-01-01</lastmod>", "<lastmod>2027-01-02</lastmod>", "")
+    listing = "".join(f"<url><loc>https://example.com/a</loc>{date}</url>" for date in dates)
+    site.overrides["/twice.xml"] = lambda: (f"<urlset>{listing}</urlset>".encode(), "application/xml", 200)
+    pages = read_sitemap(Fetcher("x", per_second=0), address(server) + "/twice.xml")
+    assert pages == {"https://example.com/a": "2027-01-02"}
 
 
 def test_two_addresses_with_one_id_are_reported(start, tmp_path):
