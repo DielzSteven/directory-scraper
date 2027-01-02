@@ -1,6 +1,6 @@
 """The run report: what was collected, whether it matches the sitemap, and what went wrong."""
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -48,7 +48,7 @@ def duration(seconds: float) -> str:
 
 
 def when(stamp: str) -> str:
-    moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+    moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     return f"{moment.day} {moment:%B %Y at %H:%M} UTC"
 
 
@@ -96,11 +96,11 @@ def page(report: dict[str, Any]) -> str:
     label = "First full run" if report["first_run"] else "Update run"
     if report.get("limit"):
         label = f"Sample run of {p['in_sitemap']:,} profiles"
-    html = [f"<!DOCTYPE html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-            f"<title>{escape(report['name'])}: run report</title><style>{CSS}</style><main>"
-            f"<h1>{escape(report['name'])}</h1><p class=meta>{label}, started {when(report['started'])}, "
-            f"took {duration(report['seconds'])}</p>"
-            f'<div class="verdict {kind}">{escape(title)}<span>{escape(text)}</span></div>']
+    html = [(f"<!DOCTYPE html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+             f"<title>{escape(report['name'])}: run report</title><style>{CSS}</style><main>"
+             f"<h1>{escape(report['name'])}</h1><p class=meta>{label}, started {when(report['started'])}, "
+             f"took {duration(report['seconds'])}</p>"
+             f'<div class="verdict {kind}">{escape(title)}<span>{escape(text)}</span></div>')]
     if not report["first_run"]:
         html.append("<h2>What changed since the last run</h2><div class=tiles>" + tile(f"{ch['added']:,}", "added") +
                     tile(f"{ch['changed']:,}", "changed") + tile(f"{ch['removed']:,}", "removed from the site") +

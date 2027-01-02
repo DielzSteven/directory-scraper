@@ -36,7 +36,7 @@ def main() -> None:
         report = Run(config, choice.out, choice.rate, choice.workers, choice.limit).go()
     except KeyboardInterrupt:
         sys.exit("\nStopped. Run the same command again to carry on.")
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - show a short message, not a traceback
         sys.exit(f"Could not finish: {error}\nProgress is saved. Run the same command again to carry on.")
     profiles, photos = report["profiles"], report["photos"]
     print(f"\n{profiles['collected']:,} of {profiles['in_sitemap']:,} profiles and "

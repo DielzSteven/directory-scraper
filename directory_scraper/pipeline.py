@@ -103,7 +103,7 @@ class Run:
             with Image.open(io.BytesIO(body)) as image:
                 image.load()
                 extension, (width, height) = EXTENSIONS.get(image.format or ""), image.size
-        except Exception:
+        except Exception:  # noqa: BLE001 - Pillow raises all sorts of errors on damaged files
             extension = None
         if not extension:
             raise FetchError("file is not a readable photo")
@@ -141,7 +141,7 @@ class Run:
                 self.stop.set()
             except FetchError as error:
                 fail(row, str(error))
-            except Exception as error:  # a page in a shape we didn't expect
+            except Exception as error:  # noqa: BLE001 - a page in a shape we didn't expect
                 fail(row, f"{type(error).__name__}: {error}"[:300])
 
         total, finished, step = len(rows), 0, max(1, len(rows) // 10)
@@ -242,10 +242,11 @@ class Run:
             "SELECT ph.* FROM photos ph JOIN profiles p ON p.id=ph.profile_id WHERE p.removed_at IS NULL "
             "ORDER BY ph.profile_id, ph.position") if row["profile_id"] in listed]
         photo = Counter(row["status"] for row in photos)
-        problems = [dict(kind="profile", profile_id=r["id"], url=r["url"], error=r["error"]) for r in self.store.rows(
-            "SELECT id, url, error FROM profiles WHERE status='failed' AND removed_at IS NULL ORDER BY id")
-            if r["id"] in listed]
-        problems += [dict(kind="photo", profile_id=r["profile_id"], url=r["url"], error=r["error"])
+        problems = [{"kind": "profile", "profile_id": r["id"], "url": r["url"], "error": r["error"]}
+                    for r in self.store.rows("SELECT id, url, error FROM profiles WHERE status='failed' "
+                                             "AND removed_at IS NULL ORDER BY id")
+                    if r["id"] in listed]
+        problems += [{"kind": "photo", "profile_id": r["profile_id"], "url": r["url"], "error": r["error"]}
                      for r in photos if r["status"] == "failed"]
         size = sum(row["bytes"] for row in photos if row["status"] == "done")
         counted = status["done"] + status["failed"]

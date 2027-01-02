@@ -7,9 +7,8 @@ import re
 import sys
 from pathlib import Path
 
-from PIL import Image
-
 from demo_site import Directory
+from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 DOCS = HERE.parent / "docs"
